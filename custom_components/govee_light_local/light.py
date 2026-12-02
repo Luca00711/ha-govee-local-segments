@@ -498,10 +498,24 @@ class GoveeSegmentLight(
             mask = 1 << (self._index - 1)
             payload = bytes([0x33, 0x05, 0x15, 0x01, 0, 0, 0, k >> 8, k & 255, 0, 0, 0, mask])
             await self._device.send_raw_command(_segment_frame(payload))
+            # CCT and brightness are separate commands. Allow the device
+            # time to process the first frame before sending the second.
+            await asyncio.sleep(max(SEGMENT_SEND_DELAY, 0.15))
+            percent = max(1, min(100, round(self._seg_brightness * 100 / 255)))
+            brightness_payload = bytes([0x33, 0x05, 0x15, 0x02, percent, mask])
+            await self._device.send_raw_command(_segment_frame(brightness_payload))
         else:
             await self._device.set_segment_rgb_color(
                 self._index, *scale(self._base_rgb, self._seg_brightness)
             )
+            if self._device.sku == "H60B2":
+                # RGB already emulates brightness by scaling the color.
+                # Reset hardware brightness left over from CCT mode.
+                await asyncio.sleep(max(SEGMENT_SEND_DELAY, 0.15))
+                mask = 1 << (self._index - 1)
+                await self._device.send_raw_command(
+                    _segment_frame(bytes([0x33, 0x05, 0x15, 0x02, 100, mask]))
+                )
         self._seg_on = True
         self.async_write_ha_state()
 
