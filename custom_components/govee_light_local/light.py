@@ -402,6 +402,15 @@ class GoveeLight(CoordinatorEntity[GoveeLocalApiCoordinator], LightEntity):
             self._last_color_state = None
 
 
+def _segment_frame(payload: bytes) -> str:
+    """Encode an experimental 20-byte LAN command."""
+    data = payload + bytes(19 - len(payload))
+    checksum = 0
+    for value in data:
+        checksum ^= value
+    return (data + bytes([checksum])).hex()
+
+
 class GoveeSegmentLight(
     CoordinatorEntity[GoveeLocalApiCoordinator], LightEntity, RestoreEntity
 ):
@@ -434,6 +443,11 @@ class GoveeSegmentLight(
         self._base_rgb: RGB | None = None
         self._seg_brightness: int = 255
         self._seg_on: bool = True
+        self._attr_color_temp_kelvin = None
+        if device.sku == "H60B2":
+            self._attr_supported_color_modes = {ColorMode.RGB, ColorMode.COLOR_TEMP}
+            self._attr_min_color_temp_kelvin = 2700
+            self._attr_max_color_temp_kelvin = 6500
 
     @property
     @override
@@ -464,7 +478,12 @@ class GoveeSegmentLight(
     @override
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Set the segment color and/or brightness."""
+        if ATTR_COLOR_TEMP_KELVIN in kwargs and ColorMode.COLOR_TEMP in self._attr_supported_color_modes:
+            self._attr_color_temp_kelvin = int(kwargs[ATTR_COLOR_TEMP_KELVIN])
+            self._attr_color_mode = ColorMode.COLOR_TEMP
         if ATTR_RGB_COLOR in kwargs:
+            self._attr_color_mode = ColorMode.RGB
+            self._attr_color_temp_kelvin = None
             self._base_rgb = tuple(kwargs[ATTR_RGB_COLOR])  # type: ignore[assignment]
         if ATTR_BRIGHTNESS in kwargs:
             self._seg_brightness = int(kwargs[ATTR_BRIGHTNESS])
@@ -473,9 +492,16 @@ class GoveeSegmentLight(
 
         if not self._device.on:
             await self.coordinator.turn_on(self._device)
-        await self._device.set_segment_rgb_color(
-            self._index, *scale(self._base_rgb, self._seg_brightness)
-        )
+        if self._attr_color_mode == ColorMode.COLOR_TEMP and self._attr_color_temp_kelvin is not None:
+            # Experimental H60B2 native CCT packet; hardware support unverified.
+            k = self._attr_color_temp_kelvin
+            mask = 1 << (self._index - 1)
+            payload = bytes([0x33, 0x05, 0x15, 0x01, 0, 0, 0, k >> 8, k & 255, 0, 0, 0, mask])
+            await self._device.send_raw_command(_segment_frame(payload))
+        else:
+            await self._device.set_segment_rgb_color(
+                self._index, *scale(self._base_rgb, self._seg_brightness)
+            )
         self._seg_on = True
         self.async_write_ha_state()
 
@@ -503,6 +529,10 @@ class GoveeSegmentLight(
         await super().async_added_to_hass()
         if (last := await self.async_get_last_state()) is not None:
             self._seg_on = last.state == STATE_ON
+            if ColorMode.COLOR_TEMP in self._attr_supported_color_modes and last.attributes.get("color_mode") == ColorMode.COLOR_TEMP:
+                self._attr_color_temp_kelvin = last.attributes.get(ATTR_COLOR_TEMP_KELVIN)
+                if self._attr_color_temp_kelvin is not None:
+                    self._attr_color_mode = ColorMode.COLOR_TEMP
             if (rgb := last.attributes.get(ATTR_RGB_COLOR)) is not None:
                 self._base_rgb = tuple(rgb)  # type: ignore[assignment]
             if (brightness := last.attributes.get(ATTR_BRIGHTNESS)) is not None:
@@ -525,6 +555,8 @@ class GoveeSegmentLight(
     @callback
     def _segments_changed(self, colors: list[RGB] | None) -> None:
         """Update after the main light changed the whole lamp."""
+        self._attr_color_mode = ColorMode.RGB
+        self._attr_color_temp_kelvin = None
         if colors is None:
             self._base_rgb = None
         else:
